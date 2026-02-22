@@ -1768,47 +1768,266 @@ impl BackendStorage for CudaStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConv1D,
     ) -> Result<Self> {
-        const USE_IM2COL_CONV1D: bool = true;
-
         let device = self.device().clone();
-        if !USE_IM2COL_CONV1D {
-            let slice = Conv1D(params).map(&self.slice, l, &kernel.slice, kernel_l, &device)?;
-            return Ok(Self { slice, device });
+        let b = params.b_size;
+        let c_in = params.c_in;
+        let c_out = params.c_out;
+        let l_in = params.l_in;
+        let l_out = params.l_out();
+        let k_size = params.k_size;
+        let stride = params.stride;
+        let dilation = params.dilation;
+        let padding = params.padding;
+
+        // Fast path: k-loop GEMM approach for contiguous F32 inputs with stride=1.
+        // Instead of materializing a k_size× im2col buffer, decompose the convolution
+        // as k_size separate GEMMs, each reading from the input at a different offset.
+        //
+        // conv1d: out[b, co, l] = sum_{ki, ci} inp[b, ci, l + ki*d - p] * kern[co, ci, ki]
+        //
+        // Decomposed as k_size batched GEMMs (accumulating with beta=1):
+        //   out_T[b, l, co] += inp_view[b, ci, ki*d + l]^T @ kern_slice[ki, co, ci]^T
+        //
+        // Each inp_view is just a strided offset into the (padded) input — no copy.
+        // Kernel is reshaped once from [c_out, c_in, k] to [k, c_out, c_in] (one small copy).
+        let can_use_kloop = l.is_contiguous() && kernel_l.is_contiguous() && stride == 1;
+
+        if !can_use_kloop {
+            // Fallback to im2col + matmul
+            let col = Im2Col1D {
+                l_k: k_size,
+                stride,
+                dilation,
+                padding,
+            }
+            .map(&self.slice, &device, l)?;
+            let col = Self {
+                slice: col,
+                device: device.clone(),
+            };
+            let k = k_size * c_in;
+            let m = l_out;
+            let col_l = Layout::contiguous((b * m, k));
+            let res = if kernel_l.is_contiguous() {
+                let kernel_l = Layout::contiguous_with_offset((c_out, k), kernel_l.start_offset())
+                    .transpose(0, 1)?;
+                col.matmul(kernel, (1, b * m, c_out, k), &col_l, &kernel_l)?
+            } else {
+                let mut kernel_c = unsafe {
+                    self.device()
+                        .alloc_uninit(kernel_l.shape(), kernel.dtype())?
+                };
+                kernel.copy_strided_src(&mut kernel_c, 0, kernel_l)?;
+                let kernel_l = Layout::contiguous_with_offset((c_out, k), kernel_l.start_offset())
+                    .transpose(0, 1)?;
+                col.matmul(kernel, (1, b * m, c_out, k), &col_l, &kernel_l)?
+            };
+            let res_l = Layout::contiguous((b, l_out, c_out)).transpose(1, 2)?;
+            let mut res_t = unsafe { self.device().alloc_uninit(res_l.shape(), res.dtype())? };
+            res.copy_strided_src(&mut res_t, 0, &res_l)?;
+            return Ok(Self {
+                slice: res_t.slice,
+                device: res_t.device,
+            });
         }
 
-        let col = Im2Col1D {
-            l_k: params.k_size,
-            stride: params.stride,
-            dilation: params.dilation,
-            padding: params.padding,
+        // --- k-loop GEMM implementation (F32 only, stride=1) ---
+        //
+        // Decompose conv1d as k_size batched GEMMs without im2col materialization.
+        // Kernel is reshaped once from [c_out, c_in, k] to [k, c_out, c_in].
+        // Input is zero-padded once (if needed) — much smaller than k× im2col expansion.
+        // Each GEMM reads from the input at a different offset, accumulating with beta=1.
+        match (&self.slice, &kernel.slice) {
+            (S::F32(inp), S::F32(_kern)) => {
+                use cudarc::cublas::sys::cublasOperation_t;
+                use cudarc::driver::DevicePtrMut;
+
+                let inp_offset = l.start_offset();
+
+                // 1. Pad input: [b, c_in, l_padded] with zeros at boundaries.
+                //    When padding > 0, allocate a zero-filled buffer and copy rows in.
+                //    When padding == 0, l_padded == l_in and inp is used directly (no copy).
+                let l_padded = padding + l_in + padding;
+                let inp_padded: Option<CudaSlice<f32>> = if padding > 0 {
+                    let padded = device.alloc_zeros::<f32>(b * c_in * l_padded)?;
+                    // copy2d(src, dst, d1, d2, src_s, dst_s):
+                    //   d1 = b*c_in rows, d2 = l_in cols per row
+                    //   src_s = l_in (source row stride), dst_s = l_padded (dest row stride)
+                    //   dst starts at offset `padding` to center the data.
+                    let cfg = LaunchConfig::for_num_elems((b * c_in * l_in) as u32);
+                    let func = device.get_or_load_func("copy2d_f32", &kernels::FILL)?;
+                    {
+                        let (src_ptr, _gs) = slice_ptr(inp, inp_offset);
+                        let (dst_ptr, _gd) = slice_ptr(&padded, padding);
+                        let mut builder = func.builder();
+                        barg!(builder, src_ptr);
+                        barg!(builder, dst_ptr);
+                        barg!(builder, (b * c_in) as u32);
+                        barg!(builder, l_in as u32);
+                        barg!(builder, l_in as u32);
+                        barg!(builder, l_padded as u32);
+                        unsafe { builder.launch(cfg) }.w()?;
+                    }
+                    Some(padded)
+                } else {
+                    None
+                };
+
+                // 2. Reshape kernel: [c_out, c_in, k_size] → [k_size, c_out, c_in] contiguous.
+                //    Permuted strides: kern_r[ki, co, ci] = kern[co, ci, ki]
+                let kern_reshaped = {
+                    let perm_l = Layout::new(
+                        (k_size, c_out, c_in).into(),
+                        vec![1, c_in * k_size, k_size],
+                        kernel_l.start_offset(),
+                    );
+                    let mut kern_dst =
+                        unsafe { device.alloc_uninit(perm_l.shape(), kernel.dtype())? };
+                    kernel.copy_strided_src(&mut kern_dst, 0, &perm_l)?;
+                    match kern_dst.slice {
+                        S::F32(s) => s,
+                        _ => unreachable!(),
+                    }
+                };
+
+                // 3. Allocate output: [b, c_out, l_out] contiguous.
+                let out_el = b * c_out * l_out;
+                let mut out = unsafe { device.alloc::<f32>(out_el)? };
+
+                let compute_type = if gemm_reduced_precision_f32() {
+                    cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32
+                } else {
+                    cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F
+                };
+
+                // 4. k-loop GEMMs — output directly in row-major [b, c_out, l_out].
+                //
+                // out[b, co, l] += kern_r[ki, co, ci] * inp_padded[b, ci, ki*d + l]
+                //
+                // To avoid a post-GEMM transpose, we write C in col-major [l_out, c_out]
+                // which IS [c_out, l_out] in row-major (C-order).
+                //
+                // cuBLAS: C = alpha * op(A) * op(B) + beta * C
+                //   where C is [m, n] col-major = [l_out rows, c_out cols], ldc=l_out
+                //
+                //   A = inp_padded[b, :, ki*d..]: stored as [l_padded, c_in] col-major
+                //     (the input [c_in, l_padded] row-major = [l_padded, c_in] col-major)
+                //     transa=T → op(A) = A^T = [c_in, l_padded], read l_out rows
+                //     op(A)[ci, l] = A[l, ci] = inp[ci, ki*d + l] ✓
+                //     lda = l_padded, m = l_out (output rows = cols of op(A)^T)
+                //     Wait — m = rows of op(A). op(A) = [l_out, c_in]? No.
+                //
+                //   Correction: m=l_out, n=c_out, k=c_in
+                //   op(A) should be [l_out, c_in]: transa=N, A stored as [l_out, c_in] col-major
+                //     A[l, ci] = inp_flat[ci * l_padded + ki*d + l], lda = l_padded
+                //     We need m rows = l_out, but A has l_padded rows. cuBLAS only reads
+                //     the first m=l_out rows. transa=N, op(A) = A[:l_out, :] = [l_out, c_in]. ✓
+                //
+                //   op(B) should be [c_in, c_out]: transb=N, B stored as [c_in, c_out] col-major
+                //     B[ci, co] = kern_slice[co * c_in + ci] = kern_r[ki, co, ci] ✓
+                //     ldb = c_in
+                //
+                //   C[l, co] = sum_ci inp[ci, ki*d + l] * kern_r[ki, co, ci] = out[co, l] ✓
+                //
+                // Batch strides:
+                //   stride_a = c_in * l_padded (per-batch in inp)
+                //   stride_b = 0 (same kernel for all batches)
+                //   stride_c = c_out * l_out (per-batch in output)
+                let m = l_out as i32; // rows of C and op(A)
+                let n = c_out as i32; // cols of C and op(B)
+                let k_dim = c_in as i32; // inner dimension
+                let stride_a: i64 = (c_in * l_padded) as i64; // per-batch in inp
+                let stride_b: i64 = 0; // same kernel for all batches
+                let stride_c: i64 = (c_out * l_out) as i64; // per-batch in output
+
+                // Get a reference to the input data for the k-loop.
+                // If we padded, use the owned padded buffer; otherwise use the
+                // original input slice (offset already applied).
+                let inp_ref: &CudaSlice<f32> = match &inp_padded {
+                    Some(padded) => padded,
+                    None => inp,
+                };
+                // When no padding, inp_ref points to the start of the original
+                // CudaSlice. The actual data starts at inp_offset, so we need to
+                // account for it when slicing into inp_ref.
+                let inp_base_offset = if padding > 0 { 0 } else { inp_offset };
+
+                let stream = device.cuda_stream().clone();
+
+                for ki in 0..k_size {
+                    let alpha: f32 = 1.0;
+                    let beta: f32 = if ki == 0 { 0.0 } else { 1.0 };
+
+                    let inp_slice = inp_ref.slice(inp_base_offset + ki * dilation..);
+                    let kern_slice = kern_reshaped.slice(ki * c_out * c_in..);
+
+                    let (a_ptr, _ga) = inp_slice.device_ptr(&stream);
+                    let (b_ptr, _gb) = kern_slice.device_ptr(&stream);
+                    let (c_ptr, _gc) = out.device_ptr_mut(&stream);
+
+                    unsafe {
+                        cudarc::cublas::result::gemm_strided_batched_ex(
+                            *device.blas.handle(),
+                            cublasOperation_t::CUBLAS_OP_N, // transa: A as-is
+                            cublasOperation_t::CUBLAS_OP_N, // transb: B as-is
+                            m,
+                            n,
+                            k_dim,
+                            &alpha as *const f32 as *const _,
+                            a_ptr as *const _,
+                            cudarc::cublas::sys::cudaDataType_t::CUDA_R_32F,
+                            l_padded as i32, // lda = l_padded (A stored [l_padded, c_in] col-major)
+                            stride_a,
+                            b_ptr as *const _,
+                            cudarc::cublas::sys::cudaDataType_t::CUDA_R_32F,
+                            k_dim, // ldb = c_in (B stored [c_in, c_out] col-major)
+                            stride_b,
+                            &beta as *const f32 as *const _,
+                            c_ptr as *mut _,
+                            cudarc::cublas::sys::cudaDataType_t::CUDA_R_32F,
+                            m, // ldc = l_out
+                            stride_c,
+                            b as i32,
+                            compute_type,
+                            cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        )
+                        .w()?;
+                    }
+                }
+
+                Ok(Self {
+                    slice: S::F32(out),
+                    device,
+                })
+            }
+            _ => {
+                // Fallback to im2col for non-f32 types
+                let col = Im2Col1D {
+                    l_k: k_size,
+                    stride,
+                    dilation,
+                    padding,
+                }
+                .map(&self.slice, &device, l)?;
+                let col = Self {
+                    slice: col,
+                    device: device.clone(),
+                };
+                let k = k_size * c_in;
+                let m = l_out;
+                let col_l = Layout::contiguous((b * m, k));
+                let kernel_l = Layout::contiguous_with_offset((c_out, k), kernel_l.start_offset())
+                    .transpose(0, 1)?;
+                let res = col.matmul(kernel, (1, b * m, c_out, k), &col_l, &kernel_l)?;
+                let res_l = Layout::contiguous((b, l_out, c_out)).transpose(1, 2)?;
+                let mut res_t = unsafe { self.device().alloc_uninit(res_l.shape(), res.dtype())? };
+                res.copy_strided_src(&mut res_t, 0, &res_l)?;
+                Ok(Self {
+                    slice: res_t.slice,
+                    device: res_t.device,
+                })
+            }
         }
-        .map(&self.slice, &device, l)?;
-        let col = Self { slice: col, device };
-        let l_out = params.l_out();
-        let b = params.b_size;
-        let n = params.c_out;
-        let k = params.k_size * params.c_in;
-        let m = l_out;
-        let col_l = Layout::contiguous((b * m, k));
-        let res = if kernel_l.is_contiguous() {
-            let kernel_l =
-                Layout::contiguous_with_offset((n, k), kernel_l.start_offset()).transpose(0, 1)?;
-            col.matmul(kernel, (1, b * m, n, k), &col_l, &kernel_l)?
-        } else {
-            // Make the kernel contiguous if not already the case.
-            let mut kernel_c = unsafe {
-                self.device()
-                    .alloc_uninit(kernel_l.shape(), kernel.dtype())?
-            };
-            kernel.copy_strided_src(&mut kernel_c, 0, kernel_l)?;
-            let kernel_l =
-                Layout::contiguous_with_offset((n, k), kernel_l.start_offset()).transpose(0, 1)?;
-            col.matmul(kernel, (1, b * m, n, k), &col_l, &kernel_l)?
-        };
-        let res_l = Layout::contiguous((b, l_out, n)).transpose(1, 2)?;
-        let mut res_t = unsafe { self.device().alloc_uninit(res_l.shape(), res.dtype())? };
-        res.copy_strided_src(&mut res_t, 0, &res_l)?;
-        Ok(res_t)
     }
 
     #[cfg(feature = "cudnn")]
