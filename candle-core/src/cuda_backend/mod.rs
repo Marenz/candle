@@ -1893,10 +1893,10 @@ impl BackendStorage for CudaStorage {
         const USE_COL2IM_CONV1D_TR: bool = true;
 
         let device = self.device().clone();
-        let can_use_col2im = kernel_l.is_contiguous()
-            && params.dilation == 1
-            && params.padding == 0
-            && params.output_padding == 0;
+        // matmul+col2im path: supports dilation==1, output_padding==0, contiguous kernel.
+        // Padding is handled by computing the full (unpadded) output and trimming.
+        let can_use_col2im =
+            kernel_l.is_contiguous() && params.dilation == 1 && params.output_padding == 0;
         let slice = if USE_COL2IM_CONV1D_TR && can_use_col2im {
             let (b_size, c_in, l_in) = l.shape().dims3()?;
             let (c_in2, c_out, k_size) = kernel_l.shape().dims3()?;
@@ -1932,10 +1932,30 @@ impl BackendStorage for CudaStorage {
                 )?
             };
             let col_l = Layout::contiguous((b_size, l_in, c_out, k_size));
-            Col2Im1D {
+            let full = Col2Im1D {
                 stride: params.stride,
             }
-            .map(&col.slice, &device, &col_l)?
+            .map(&col.slice, &device, &col_l)?;
+
+            if params.padding > 0 {
+                // col2im produced the full (unpadded) output: l_out_full = (l_in-1)*stride + k_size
+                // The desired output is trimmed by `padding` on each side.
+                let l_out_full = (l_in - 1) * params.stride + k_size;
+                let l_out = params.l_out();
+                let full_l = Layout::contiguous((b_size, c_out, l_out_full));
+                // Trim: skip `padding` elements, take `l_out` elements along the last dim.
+                let trimmed_l = full_l.narrow(2, /* offset */ params.padding, l_out)?;
+                let full_storage = CudaStorage {
+                    slice: full,
+                    device: device.clone(),
+                };
+                let mut trimmed =
+                    unsafe { device.alloc_uninit(trimmed_l.shape(), full_storage.dtype())? };
+                full_storage.copy_strided_src(&mut trimmed, 0, &trimmed_l)?;
+                trimmed.slice
+            } else {
+                full
+            }
         } else {
             ConvTranspose1D(params).map(&self.slice, l, &kernel.slice, kernel_l, &device)?
         };
